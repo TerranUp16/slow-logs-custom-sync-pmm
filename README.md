@@ -166,6 +166,7 @@ Let's Encrypt cert alone by default. Details:
 ## Further documentation
 
 - **[RUNBOOK.md](RUNBOOK.md)** — full step-by-step deployment and operational procedures.
+- **[UPGRADING.md](UPGRADING.md)** — upgrading a sink that's already running, including sinks whose scripts were edited with `sed` to change the PMM service name.
 - **[docs/architecture.md](docs/architecture.md)** — why this exists, and how the pipeline works end to end.
 - **[docs/tls-and-certificates.md](docs/tls-and-certificates.md)** — mTLS design, DO's certificate quirks, and the DNS-01 alternative for private/VPC sinks.
 - **[docs/sslip.md](docs/sslip.md)** — using sslip.io to test without owning a domain.
