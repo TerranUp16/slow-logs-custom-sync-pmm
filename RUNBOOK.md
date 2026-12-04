@@ -390,7 +390,8 @@ picks up the current `.env` (e.g. a new `DB_PASS` after a DB replacement, or
 changed labels). QAN history stays available under the service name; the
 service's PMM ID changes. To force a full node re-registration (e.g. after
 rotating `PMM_TOKEN` while the old token still works), run
-`PMM_FORCE_REREGISTER=1 bash setup.sh`.
+`PMM_FORCE_REREGISTER=1 bash setup.sh`. Upgrading a sink that's already
+running: see [UPGRADING.md](UPGRADING.md).
 
 It also disables PMM's own built-in slow-log rotation for the service and
 leaves rotation to the sink's logrotate config. PMM's rotation renames
@@ -711,6 +712,7 @@ applies, rather than you needing to guess from the symptom alone.
 | QAN stopped; the `slow_query_log_file` symlink is gone but `<that path>.old` exists; `journalctl -u pmm-agent` repeats `Failed to stat … no such file or directory` while `pmm-admin list` still shows `mysql_slowlog_agent Running` | PMM's own slow-log rotation fired (default limit 1 GiB): it renames the slow-log path to `.old` and expects `mysqld` to recreate it, which can't happen here. Fix: `git pull && bash setup.sh` — it recreates the symlink, removes the stale `.old`, and sets the service's PMM-side rotation limit to 0 (disabled). `diagnose.sh` and `verify-slow-log.sh` both detect this state |
 | QAN stopped right after a DB failover, maintenance or resize; `pmm-admin list` shows the slowlog agent `Waiting`; `verify-slow-log.sh` says the `slow_query_log_file` path doesn't exist | Expected for up to ~1 minute. DO's `slow_query_log_file` embeds the serving node's hostname (`…/<cluster>-<n>-slow.log`), and a failover — or a resize, which replaces nodes — moves the primary to a node with a different `<n>` (observed: `-1` → `-4`). `mysql-sink-reconcile.timer` notices within a minute and adds the symlink at the new path; the slowlog agent resumes by itself. If it doesn't: `systemctl status mysql-sink-reconcile.timer` and `journalctl -u mysql-sink-reconcile -n 20`; on sinks set up before the timer existed, `git pull && bash setup.sh` installs it (and fixes the path right away) |
 | `./gen-certs.sh: Permission denied` | Your clone predates the scripts being marked executable in git. Run `bash gen-certs.sh` (or `git pull`) |
+| `git pull` says "Your local changes to the following files would be overwritten by merge: destruct.sh setup.sh" | The scripts were edited by hand, usually with `sed` to change the PMM service name before `PMM_SERVICE_NAME` existed. See [UPGRADING.md](UPGRADING.md#sinks-with-the-sed-edit) |
 | `test_prepared_statements.py` fails with `AttributeError: module 'ssl' has no attribute 'wrap_socket'` | You're using Ubuntu 24.04's apt `python3-mysql.connector` (8.0.15), which doesn't work on Python 3.12. Use the venv from Step 6 instead |
 | `mysql_probe`/`setup.sh` preflight fails with `ERROR 1045 Access denied` | Networking is fine (you got a real MySQL auth response, not a timeout) — this is a credentials issue. Check `DB_PASS` in `.env` matches the current `pmm_monitor` password exactly; if `.env` was ever edited on Windows, check for a stray trailing `\r` (`cat -A .env \| grep DB_PASS` — a `^M` before the line end means CRLF snuck in and is silently corrupting the password when bash sources it: fix with `sed -i 's/\r$//' .env`). Also confirm `pmm_monitor` actually exists on *this* DB cluster, not a previous one. |
 | PMM agents not Running | `journalctl -u pmm-agent -n 50`; verify `PMM_TOKEN` is valid; check PMM server is reachable on port 443 |
