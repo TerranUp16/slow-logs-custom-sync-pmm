@@ -312,7 +312,10 @@ present it. Use that **same hostname** as the destination.
 
 In the DO control panel, [go to **Databases → your cluster → Settings → Log
 Forwarding**](https://docs.digitalocean.com/products/databases/mysql/how-to/forward-logs/)
-and add (or edit) a Rsyslog Destination. The form has these fields, top to bottom —
+and add (or edit) a Rsyslog Destination. Each database gets exactly one
+rsyslog destination, this sink's. If it already has one for another sink,
+edit that one rather than adding a second (see the `certificate verify failed`
+row in Troubleshooting). The form has these fields, top to bottom —
 field names below match the DO UI exactly:
 
 - **Destination name** — any label; using `SINK_HOSTNAME` itself is fine and keeps
@@ -509,6 +512,13 @@ Don't point two endpoints' Log Forwarding at the same sink. A sink has one
 ingest stream and one reconstructed log, so the second endpoint's slow queries
 would show up in QAN under the first endpoint's service.
 
+Don't give one endpoint two sinks either: keep exactly one rsyslog Log
+Forwarding destination per endpoint. With a second destination, DO has sent
+the existing destination's client certificate to the new one, so the new sink
+receives nothing (see the `certificate verify failed` row in Troubleshooting).
+To compare two sinks, for example old and new code, fork the database and
+give each copy its own sink and its own workload.
+
 ### What must be unique per sink
 
 PMM requires unique service names, and `pmm-admin config --force` replaces any
@@ -632,7 +642,8 @@ needs updating, it isn't a no-op this time:
    **Client Certificate** and **Client Key** fields to the new Droplet's
    `certs/do-client-cert.pem`/`do-client-key.pem` contents. If `SINK_HOSTNAME`
    changed, also update the destination. **CA Certificate** stays blank as
-   before.
+   before. Edit the existing destination. Don't add a second one next to it:
+   DO can then present the old sink's client certificate to the new sink.
 5. Run `bash setup.sh` on the new Droplet (Step 5). It obtains a fresh Let's
    Encrypt cert for `SINK_HOSTNAME` (HTTP-01 needs port 80 reachable and the
    A record pointing here). If the new Droplet ends up with the **same node
@@ -706,7 +717,7 @@ applies, rather than you needing to guess from the symptom alone.
 | "The file the saved position is in is gone or has changed" in daemon logs | The daemon was stopped long enough for logrotate to rotate `combined_mysql.log` twice (more than a day), or the file was replaced. The daemon read the current file from the start, so slow queries in the rotated-away file are missing from QAN |
 | "Couldn't save position" or "Can't write …/position.json" in daemon logs | The daemon can't write its state directory, `/var/lib/mysql_sink/slow-query-sink`. systemd creates it from the unit's `StateDirectory=`, owned by `mysqlsink` with mode `700`. Check the disk isn't full (`df -h /var/lib`) and that the unit file is current (`git pull && bash setup.sh`). Until it's fixed, a restart skips what arrives while the daemon is down |
 | `diagnose.sh` warns about rsyslog TLS errors such as `http request`, `Handshake failed`, or a remote like `*.shodan.io` | Port 6514 is open to the internet, so scanners connect to it; mutual TLS rejects them and rsyslog logs the failed handshake. That's harmless noise when stage 7 shows data arriving. A handshake failure from DO itself shows up as no data arriving at all (see the `combined_mysql.log` row above, and the `certificate verify failed` row below) |
-| Nothing reaches `combined_mysql.log`, and `journalctl -u rsyslog` (or `diagnose.sh` stage 5) keeps showing `certificate verify failed`, with `Certificate error … issuer = /CN=mysql-sink-ca subject = /CN=do-logforward-client err 20:unable to get local issuer certificate` | That's DO's forwarder, not a scanner (`CN=do-logforward-client` is the client certificate `gen-certs.sh` makes), presenting a client certificate this sink's CA (`certs/ca.pem`) didn't sign. Most likely, DO's Log Forwarding destination doesn't have this sink's current client certificate and key: they were pasted from another sink, or `gen-certs.sh` was re-run after pasting them (each run makes a new CA). Fix: paste both again from this sink (`cat certs/do-client-cert.pem`, `cat certs/do-client-key.pem`) into the destination and save (Step 4). Less likely: the database has another rsyslog destination with its own client certificate (an old sink, or another log tool). In testing, DO once sent a newly added destination the other destination's client certificate, for at least 6 minutes; two later new destinations got their own within 30 seconds, and the existing destination was never affected. If pasting again doesn't help, delete the destination in DO and add it again. It's fixed when the error stops and `ss -tn state established '( sport = :6514 )'` shows DO's connection |
+| Nothing reaches `combined_mysql.log`, and `journalctl -u rsyslog` (or `diagnose.sh` stage 5) keeps showing `certificate verify failed`, with `Certificate error … issuer = /CN=mysql-sink-ca subject = /CN=do-logforward-client err 20:unable to get local issuer certificate` | That's DO's forwarder, not a scanner (`CN=do-logforward-client` is the client certificate `gen-certs.sh` makes), presenting a client certificate this sink's CA (`certs/ca.pem`) didn't sign. Two causes; check the database's Log Forwarding list first. **(1) The database has more than one rsyslog destination** (another sink, an old sink, or another tool with a client certificate). That isn't supported: one sink per database, one destination per database. DO can present one destination's client certificate to the other. In testing, a newly added second destination got the existing destination's certificate in 3 of 5 tries, while the existing destination kept working. It lasted 25 minutes and more, and deleting and re-adding the new destination didn't fix it: DO made no connection for about 28 minutes, then sent the wrong certificate again. Fix: delete the extra destination. To run another sink, give it its own database, for example a fork. **(2) The destination doesn't have this sink's current client certificate and key**: they were pasted from another sink, or `gen-certs.sh` was re-run after pasting them (each run makes a new CA). Fix: paste both again from this sink (`cat certs/do-client-cert.pem`, `cat certs/do-client-key.pem`) into the destination and save (Step 4). It's fixed when the error stops and `ss -tn state established '( sport = :6514 )'` shows DO's connection |
 | QAN worked for about a day, then stopped; `native_slow_query.log` is empty or tiny while `native_slow_query.log.1` keeps growing | Old `transform_logs.py`: it never reopened its output after logrotate's daily rotation, so it kept writing to the rotated file while PMM read the new, empty one. `diagnose.sh` stage 8 reports "daemon is writing to '…log.1'". Fix: `git pull && bash setup.sh` (it restarts the daemon on the new code) |
 | QAN stopped; the `slow_query_log_file` symlink is gone but `<that path>.old` exists; `journalctl -u pmm-agent` repeats `Failed to stat … no such file or directory` while `pmm-admin list` still shows `mysql_slowlog_agent Running` | PMM's own slow-log rotation fired (default limit 1 GiB): it renames the slow-log path to `.old` and expects `mysqld` to recreate it, which can't happen here. Fix: `git pull && bash setup.sh` — it recreates the symlink, removes the stale `.old`, and sets the service's PMM-side rotation limit to 0 (disabled). `diagnose.sh` and `verify-slow-log.sh` both detect this state |
 | QAN stopped right after a DB failover, maintenance or resize; `pmm-admin list` shows the slowlog agent `Waiting`; `verify-slow-log.sh` says the `slow_query_log_file` path doesn't exist | Expected for up to ~1 minute. DO's `slow_query_log_file` embeds the serving node's hostname (`…/<cluster>-<n>-slow.log`), and a failover — or a resize, which replaces nodes — moves the primary to a node with a different `<n>` (observed: `-1` → `-4`). `mysql-sink-reconcile.timer` notices within a minute and adds the symlink at the new path; the slowlog agent resumes by itself. If it doesn't: `systemctl status mysql-sink-reconcile.timer` and `journalctl -u mysql-sink-reconcile -n 20`; on sinks set up before the timer existed, `git pull && bash setup.sh` installs it (and fixes the path right away) |
