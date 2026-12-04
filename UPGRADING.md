@@ -67,10 +67,17 @@ What `setup.sh` does to a running sink:
 - **Restarts:** rsyslog, the daemon and the socat proxy restart to run the new
   code. QAN can miss up to a minute of queries while PMM's agent re-registers,
   and the rsyslog restart can drop a second or two of what DO was sending.
-- **From before `b3f7a0a` only:** the upgrade restart itself still skips the
-  slow queries that arrive while the daemon restarts, which is a few seconds'
-  worth. The daemon logs `No saved position (first start)` that one time.
-  Restarts after that are lossless.
+- **From before `b3f7a0a` only:** the old daemon doesn't save its place, so
+  the upgrade skips the slow queries that arrive while the daemon restarts, a
+  few seconds' worth. The daemon restarts twice, a few seconds apart. The first
+  restart comes with rsyslog's: the daemon depends on rsyslog, so it runs the
+  new code under the old systemd unit, which has nowhere to save a position.
+  The second restart is `setup.sh` installing the new unit. So
+  `journalctl -u slow-query-sink` shows `No saved position (first start)`
+  twice, with one `WARNING Can't write …/position.json` and one
+  `ERROR Couldn't save position …` between them, all within the `setup.sh`
+  run. That's expected. Restarts after that resume where the daemon stopped
+  (`Resuming … at byte …`).
 - **From before `956c77a` only:** `setup.sh` prints
   `NOTE: PMM_SERVICE_NAME not set — using the default 'do-managed-mysql'`.
   That's expected: the service keeps its old name. To silence it, add
@@ -171,8 +178,8 @@ Without the setting, `setup.sh` uses the default name, `do-managed-mysql`.
   `do-managed-mysql` and removes the service with the old name. It prints
   `Removing this sink's previous service '<name>'`. Do step 4 and run
   `bash setup.sh` again. That moves the service back to its old name and
-  removes `do-managed-mysql`. Queries from between the two runs stay in QAN
-  under `do-managed-mysql`.
+  removes `do-managed-mysql`. Any queries QAN recorded between the two runs
+  stay under `do-managed-mysql`.
 
 ---
 
@@ -207,13 +214,20 @@ upgrading PMM, check that HTTP/2 is still on.
 
 On 4 December 2026, two Ubuntu 24.04 sinks were deployed from `5b95d56`, the
 last version before `PMM_SERVICE_NAME`, and both reported to one PMM 3.10.0
-Server. One had the `sed` edit and the other didn't. Each was upgraded to
-`4d36bea` with the steps above:
+Server. One had the `sed` edit and the other didn't.
+
+Each sink had its own database: a fork of a MySQL 8.4 test cluster, with its
+own slow-query workload and a single Log Forwarding destination pointing at
+that sink. QAN had data for both services before the upgrade. Each sink was
+then upgraded to `4d36bea` with the steps above:
 
 - Both kept their PMM node ID, agent ID and service name.
-- `diagnose.sh` reported 0 failed on both.
-- QAN received queries under the same service name after the upgrade.
+- `diagnose.sh` reported 17 passed, 0 warnings, 0 failed on both.
+- QAN kept receiving queries under the same service names.
+- After the upgrade, a daemon restart resumed from its saved position.
 - Both outcomes in "If you ran `setup.sh` before adding `PMM_SERVICE_NAME`"
   were reproduced, including the recovery.
+- `destruct.sh` then removed each sink's own node and service, and nothing
+  else.
 
 Ubuntu 22.04 sinks weren't tested.
