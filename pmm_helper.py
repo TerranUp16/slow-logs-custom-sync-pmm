@@ -15,6 +15,11 @@ Subcommands (exit status matters; see each function):
   slowlog-agent-status NAME    < `pmm-admin --json list`
   stale-services NAME ADDR:PORT  < `pmm-admin --json list`
   local-status                 < `pmm-admin --json status`
+  versions                     < `pmm-admin --json status`
+  supports-update CLIENT_VERSION SERVER_VERSION
+  client-newer CLIENT_VERSION SERVER_VERSION
+  pick-client-version SERVER_VERSION  < `apt-cache madison pmm-client`
+  server-version                      (queries PMM_SERVER with PMM_TOKEN)
   node-owner NAME LOCAL_AGENT_ID      (queries PMM_SERVER with PMM_TOKEN)
   service-owner NAME LOCAL_NODE_ID    (queries PMM_SERVER with PMM_TOKEN)
   mint-token SA_NAME                  (PMM_SERVER, default admin:admin)
@@ -22,6 +27,7 @@ Subcommands (exit status matters; see each function):
 import base64
 import json
 import os
+import re
 import ssl
 import sys
 import urllib.error
@@ -66,6 +72,58 @@ def local_status(status):
     host = urllib.parse.urlsplit(url).hostname or ""
     return (s.get("agent_id") or "", s.get("node_id") or "", s.get("node_name") or "", host,
             "true" if s.get("connected") else "false")
+
+
+# ---------------------------------------------------------------------------
+# PMM versions
+# ---------------------------------------------------------------------------
+
+# `pmm-admin update` (change a service in place, keeping its ID) is new in PMM
+# 3.11.0, and it calls a PMM Server API that is new in 3.11.0 too, so both
+# sides need it.
+UPDATE_MIN = (3, 11, 0)
+
+
+def parse_version(v):
+    """(major, minor, patch) from a PMM or apt version string: "3.12.0",
+    "v3.12.0", "3.12.0-1.noble", "1:3.12.0-1.noble". None if there's no version."""
+    m = re.match(r"(?:\d+:)?v?(\d+)\.(\d+)(?:\.(\d+))?", (v or "").strip())
+    return (int(m[1]), int(m[2]), int(m[3] or 0)) if m else None
+
+
+def versions(status):
+    """(client_version, server_version) from `pmm-admin --json status`; empty
+    strings when unknown. The server version is only known while pmm-agent is
+    connected."""
+    s = status.get("pmm_agent_status") or {}
+    return (status.get("pmm_admin_version") or s.get("agent_version") or "", s.get("server_version") or "")
+
+
+def update_supported(client, server):
+    c, s = parse_version(client), parse_version(server)
+    return bool(c and s and c >= UPDATE_MIN and s >= UPDATE_MIN)
+
+
+def client_newer(client, server):
+    """True only when both versions are known and the client is newer. Percona
+    requires PMM Server >= PMM Client (pmm-upgrade docs)."""
+    c, s = parse_version(client), parse_version(server)
+    return bool(c and s and c > s)
+
+
+def pick_client_version(madison, server):
+    """The apt version string of the newest pmm-client in `apt-cache madison
+    pmm-client` output that isn't newer than PMM Server `server` ("" if none).
+    With an unparseable server version, the newest available."""
+    s = parse_version(server)
+    found = []
+    for line in madison.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 2 and parts[0] == "pmm-client":
+            v = parse_version(parts[1])
+            if v and (s is None or v <= s):
+                found.append((v, parts[1]))
+    return max(found)[1] if found else ""
 
 
 def service_owner(services_resp, name, local_node_id, nodes_resp=None):
@@ -211,6 +269,25 @@ def cmd_service_owner(name, local_node_id):
     return {"absent": 0, "here": 1, "elsewhere": 2}[verdict]
 
 
+def cmd_server_version():
+    """Print the PMM Server's version (GET /v1/server/version, Viewer role).
+    Exit 3 if it can't be read (reason on stderr)."""
+    try:
+        resp = _api("GET", "/v1/server/version", "Bearer " + os.environ.get("PMM_TOKEN", ""))
+        v = (resp.get("server") or {}).get("version") or resp.get("version") or ""
+    except urllib.error.HTTPError as e:
+        print(f"PMM API returned HTTP {e.code} for /v1/server/version", file=sys.stderr)
+        return 3
+    except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+        print(f"could not read the PMM Server version from {os.environ.get('PMM_SERVER')}: {e}", file=sys.stderr)
+        return 3
+    if not parse_version(v):
+        print(f"unexpected PMM Server version {v!r} from /v1/server/version", file=sys.stderr)
+        return 3
+    print(v)
+    return 0
+
+
 def cmd_mint_token(sa_name):
     """Create (or reuse) an Admin service account named sa_name and mint a new
     token for it; print only the token. Uses the PMM default admin:admin unless
@@ -245,7 +322,18 @@ def main(argv):
         print(__doc__)
         return 0
     cmd, args = argv[1], argv[2:]
-    if cmd in ("service-id", "slowlog-agent-id", "slowlog-agent-status", "local-status", "stale-services"):
+    if cmd == "supports-update":
+        return 0 if update_supported(args[0], args[1]) else 1
+    if cmd == "client-newer":
+        return 0 if client_newer(args[0], args[1]) else 1
+    if cmd == "pick-client-version":
+        v = pick_client_version(sys.stdin.read(), args[0])
+        print(v)
+        return 0 if v else 1
+    if cmd == "server-version":
+        return cmd_server_version()
+    if cmd in ("service-id", "slowlog-agent-id", "slowlog-agent-status", "local-status", "stale-services",
+               "versions"):
         try:
             data = json.load(sys.stdin)
         except ValueError:
@@ -266,6 +354,9 @@ def main(argv):
             ags = slowlog_agents(data, args[0])
             print("\n".join(a.get("status") or "UNKNOWN" for a in ags))
             return 0 if ags else 1
+        if cmd == "versions":
+            print(" ".join(x or "-" for x in versions(data)))
+            return 0
         print(" ".join(x or "-" for x in local_status(data)))
         return 0
     if cmd == "node-owner":

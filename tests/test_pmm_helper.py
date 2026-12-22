@@ -33,6 +33,18 @@ STATUS = {"pmm_agent_status": {
     "agent_id": "pa-1", "node_id": "node-a", "node_name": "sink-a",
     "server_url": "https://10.0.0.15:443/", "connected": True}}
 
+# A 3.12 client connected to a 3.10 server (shape of a live 3.10 `pmm-admin --json status`).
+STATUS_3_12 = {"pmm_admin_version": "3.12.0", "pmm_agent_status": {
+    "agent_id": "pa-1", "agent_version": "3.12.0", "server_version": "3.10.0", "connected": True}}
+
+# `apt-cache madison pmm-client` on 24.04, December 2026.
+MADISON = """\
+pmm-client | 3.12.0-1.noble | http://repo.percona.com/pmm3-client/apt noble/main amd64 Packages
+pmm-client | 3.11.0-1.noble | http://repo.percona.com/pmm3-client/apt noble/main amd64 Packages
+pmm-client | 3.10.0-1.noble | http://repo.percona.com/pmm3-client/apt noble/main amd64 Packages
+pmm-client |  3.9.1-1.noble | http://repo.percona.com/pmm3-client/apt noble/main amd64 Packages
+"""
+
 NODES = {
     "generic": [
         {"node_id": "node-a", "node_name": "sink-a", "address": "203.0.113.10"},
@@ -50,6 +62,49 @@ SERVICES = {"mysql": [
     {"service_id": "svc-1", "service_name": "prod-primary", "node_id": "node-a", "address": "127.0.0.1", "port": 25060},
     {"service_id": "svc-9", "service_name": "prod-replica", "node_id": "node-b", "address": "127.0.0.1", "port": 25060},
 ]}
+
+
+class VersionTests(unittest.TestCase):
+    def test_parse_version(self):
+        self.assertEqual(ph.parse_version("3.12.0"), (3, 12, 0))
+        self.assertEqual(ph.parse_version("v3.11.0"), (3, 11, 0))
+        self.assertEqual(ph.parse_version("3.10.0-1.resolute"), (3, 10, 0))
+        self.assertEqual(ph.parse_version("1:3.9.1-1.noble"), (3, 9, 1))
+        self.assertEqual(ph.parse_version("3.11"), (3, 11, 0))
+        self.assertIsNone(ph.parse_version(""))
+        self.assertIsNone(ph.parse_version("-"))
+        self.assertIsNone(ph.parse_version(None))
+
+    def test_versions_from_status(self):
+        self.assertEqual(ph.versions(STATUS_3_12), ("3.12.0", "3.10.0"))
+        # Disconnected agent: no server version.
+        self.assertEqual(ph.versions({"pmm_admin_version": "3.10.0", "pmm_agent_status": {}}), ("3.10.0", ""))
+        self.assertEqual(ph.versions({}), ("", ""))
+
+    def test_update_needs_3_11_on_both_sides(self):
+        self.assertTrue(ph.update_supported("3.11.0", "3.11.0"))
+        self.assertTrue(ph.update_supported("3.12.0", "3.13.1"))
+        self.assertFalse(ph.update_supported("3.10.0", "3.12.0"))   # old client
+        self.assertFalse(ph.update_supported("3.12.0", "3.10.0"))   # old server
+        self.assertFalse(ph.update_supported("3.12.0", ""))         # server unknown
+        self.assertTrue(ph.update_supported("4.0.0", "4.0.0"))
+        self.assertFalse(ph.update_supported("2.44.0", "3.12.0"))
+
+    def test_client_newer(self):
+        self.assertTrue(ph.client_newer("3.12.0", "3.10.0"))
+        self.assertTrue(ph.client_newer("3.10.1", "3.10.0"))
+        self.assertFalse(ph.client_newer("3.10.0", "3.10.0"))
+        self.assertFalse(ph.client_newer("3.10.0", "3.12.0"))
+        self.assertFalse(ph.client_newer("3.12.0", ""))   # unknown server: no claim
+
+    def test_pick_client_version_not_newer_than_server(self):
+        self.assertEqual(ph.pick_client_version(MADISON, "3.12.0"), "3.12.0-1.noble")
+        self.assertEqual(ph.pick_client_version(MADISON, "3.13.0"), "3.12.0-1.noble")
+        self.assertEqual(ph.pick_client_version(MADISON, "3.10.0"), "3.10.0-1.noble")
+        self.assertEqual(ph.pick_client_version(MADISON, "3.10.2"), "3.10.0-1.noble")
+        self.assertEqual(ph.pick_client_version(MADISON, "3.9.0"), "")
+        self.assertEqual(ph.pick_client_version(MADISON, ""), "3.12.0-1.noble")   # unknown: newest
+        self.assertEqual(ph.pick_client_version("", "3.12.0"), "")
 
 
 class ListingTests(unittest.TestCase):
@@ -169,6 +224,21 @@ class CliTests(unittest.TestCase):
     def test_local_status_cli_dashes_for_unknown(self):
         self.assertEqual(self.run_cli(["local-status"], {}), (0, "- - - - false\n"))
         self.assertEqual(self.run_cli(["local-status"], STATUS), (0, "pa-1 node-a sink-a 10.0.0.15 true\n"))
+
+    def test_versions_cli(self):
+        self.assertEqual(self.run_cli(["versions"], STATUS_3_12), (0, "3.12.0 3.10.0\n"))
+        self.assertEqual(self.run_cli(["versions"], {}), (0, "- -\n"))
+
+    def test_supports_update_cli(self):
+        self.assertEqual(self.run_cli(["supports-update", "3.12.0", "3.11.0"], {})[0], 0)
+        self.assertEqual(self.run_cli(["supports-update", "3.12.0", "3.10.0"], {})[0], 1)
+        self.assertEqual(self.run_cli(["supports-update", "-", "-"], {})[0], 1)
+
+    def test_pick_client_version_cli(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(MADISON)), mock.patch.object(sys, "stdout", out):
+            rc = ph.main(["pmm_helper.py", "pick-client-version", "3.10.0"])
+        self.assertEqual((rc, out.getvalue()), (0, "3.10.0-1.noble\n"))
 
     def test_garbage_stdin_is_not_a_crash(self):
         out = io.StringIO()

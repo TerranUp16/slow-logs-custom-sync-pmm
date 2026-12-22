@@ -251,6 +251,12 @@ else
 fi
 
 if command -v pmm-admin >/dev/null 2>&1; then
+  read -r PMM_CLIENT_VER PMM_SERVER_VER < <(pmm_versions) || true
+  [ "${PMM_SERVER_VER:--}" = "-" ] && PMM_SERVER_VER="unknown (pmm-agent isn't connected)"
+  echo "  PMM client ${PMM_CLIENT_VER:-unknown}, PMM Server ${PMM_SERVER_VER}"
+  if pmm_client_newer "${PMM_CLIENT_VER:--}" "${PMM_SERVER_VER:--}"; then
+    warn "pmm-client ${PMM_CLIENT_VER} is newer than the PMM Server (${PMM_SERVER_VER}); Percona requires the server to be the same version or newer. Fix: upgrade the PMM Server (UPGRADING.md, \"Upgrading PMM\")"
+  fi
   # Look up THIS sink's service by exact name, not "any mysql_slowlog_agent".
   SLOWLOG_ID="$(pmm_slowlog_agent_id "$PMM_SERVICE_NAME" | head -1)"
   if [ -n "$SLOWLOG_ID" ]; then
