@@ -175,6 +175,38 @@ pmm_local_status() {
   { pmm-admin --json status 2>/dev/null || true; } | python3 "$_PMM_HELPER" local-status
 }
 
+# pmm_versions — prints "CLIENT_VERSION SERVER_VERSION" ("-" when unknown; the
+# server version is only known while pmm-agent is connected).
+pmm_versions() {
+  { pmm-admin --json status 2>/dev/null || true; } | python3 "$_PMM_HELPER" versions
+}
+
+# pmm_supports_update CLIENT SERVER — true iff both are PMM 3.11.0 or newer,
+# so `pmm-admin update` exists and the PMM Server accepts it.
+pmm_supports_update() {
+  python3 "$_PMM_HELPER" supports-update "$1" "$2"
+}
+
+# pmm_client_newer CLIENT SERVER — true iff both are known and the client is
+# newer. Percona requires PMM Server >= PMM Client.
+pmm_client_newer() {
+  python3 "$_PMM_HELPER" client-newer "$1" "$2"
+}
+
+# pmm_server_version — the PMM Server's version, from its API (exit 3 and a
+# message on stderr if unreadable). Needs PMM_SERVER/PMM_TOKEN; works before
+# pmm-client is installed.
+pmm_server_version() {
+  PMM_SERVER="$PMM_SERVER" PMM_TOKEN="$PMM_TOKEN" python3 "$_PMM_HELPER" server-version
+}
+
+# pmm_pick_client_version SERVER_VERSION — apt version string of the newest
+# pmm-client the configured repos offer that isn't newer than SERVER_VERSION
+# (nothing, exit 1, if none). Needs the pmm3-client repo enabled.
+pmm_pick_client_version() {
+  { apt-cache madison pmm-client 2>/dev/null || true; } | python3 "$_PMM_HELPER" pick-client-version "$1"
+}
+
 # pmm_service_owner NAME LOCAL_NODE_ID — exit 0 no such service on the PMM
 # Server, 1 registered on LOCAL_NODE_ID, 2 on another node (JSON details on
 # stdout), 3 API error. Needs PMM_SERVER/PMM_TOKEN.

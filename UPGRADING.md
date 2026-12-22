@@ -9,6 +9,9 @@ The one exception is a sink whose `setup.sh` and `destruct.sh` were edited with
 way to run more than one sink against one PMM Server. Those sinks need the steps
 in [Sinks with the `sed` edit](#sinks-with-the-sed-edit) instead.
 
+To upgrade PMM itself, the PMM Server and each sink's `pmm-client`, see
+[Upgrading PMM](#upgrading-pmm).
+
 All commands run on the sink Droplet, as root, in the repo directory (the
 RUNBOOK clones it to `~/slow-logs-custom-sync-pmm`).
 
@@ -61,23 +64,26 @@ What `setup.sh` does to a running sink:
   is registered and connected under the same node name. Leave `PMM_NODE_NAME`
   unset if it was never set: the default is the Droplet's hostname, which is
   also what older versions used.
-- **PMM service:** re-registered under the same name, so it picks up the
-  current `.env`. The service gets a new PMM ID. QAN history stays available,
-  because QAN filters by service name.
+- **PMM service:** gets the current `.env`, under the same name. How depends
+  on the PMM versions, which `setup.sh` prints:
+  - PMM 3.11.0 or newer on both the PMM Server and this sink's `pmm-client`:
+    `setup.sh` updates the service in place (`pmm-admin update`) and prints
+    `updating it in place`, followed by the settings that changed. The
+    password is always listed, as `--password (new value)`, because it can't
+    be compared. The service and its agents keep their PMM IDs.
+  - PMM 3.10.0 or earlier on either side: `setup.sh` removes the service and
+    adds it again. The service gets a new PMM ID. QAN history stays available,
+    because QAN filters by service name. To get the in-place update, upgrade
+    PMM first (see [Upgrading PMM](#upgrading-pmm)).
 - **Restarts:** rsyslog, the daemon and the socat proxy restart to run the new
-  code. QAN can miss up to a minute of queries while PMM's agent re-registers,
+  code. QAN can miss up to a minute of queries while PMM's agent restarts,
   and the rsyslog restart can drop a second or two of what DO was sending.
 - **From before `b3f7a0a` only:** the old daemon doesn't save its place, so
   the upgrade skips the slow queries that arrive while the daemon restarts, a
-  few seconds' worth. The daemon restarts twice, a few seconds apart. The first
-  restart comes with rsyslog's: the daemon depends on rsyslog, so it runs the
-  new code under the old systemd unit, which has nowhere to save a position.
-  The second restart is `setup.sh` installing the new unit. So
-  `journalctl -u slow-query-sink` shows `No saved position (first start)`
-  twice, with one `WARNING Can't write …/position.json` and one
-  `ERROR Couldn't save position …` between them, all within the `setup.sh`
-  run. That's expected. Restarts after that resume where the daemon stopped
-  (`Resuming … at byte …`).
+  few seconds' worth. `journalctl -u slow-query-sink` shows
+  `No saved position (first start)` once, from the restart that comes with
+  rsyslog's. `setup.sh`'s own restart a few seconds later already resumes
+  (`Resuming … at byte …`), and so do all restarts after it.
 - **From before `956c77a` only:** `setup.sh` prints
   `NOTE: PMM_SERVICE_NAME not set — using the default 'do-managed-mysql'`.
   That's expected: the service keeps its old name. To silence it, add
@@ -160,7 +166,9 @@ The refusal leaves your files as they were. To upgrade:
    Service '<name>' already registered on this node — re-registering it with the current .env.
    ```
 
-   The node ID stays the same, and so does the service name. Everything in
+   With PMM 3.11.0 or newer on both the server and the sink, the second line
+   says `updating it in place with the current .env` instead. The node ID
+   stays the same, and so does the service name. Everything in
    [Standard upgrade](#standard-upgrade) about restarts applies here too.
 
 Once QAN shows new data under the old service name, you can delete
@@ -205,12 +213,155 @@ Without the setting, `setup.sh` uses the default name, `do-managed-mysql`.
   Report it to the repo's maintainers with one line from `combined_mysql.log`.
 
 To move to a new Droplet instead of upgrading in place, see "Re-deploying to a
-new sink Droplet" in the RUNBOOK. For the PMM Server, see RUNBOOK Step 1: after
-upgrading PMM, check that HTTP/2 is still on.
+new sink Droplet" in the RUNBOOK. For the PMM Server, see
+[Upgrading PMM](#upgrading-pmm).
+
+---
+
+## Upgrading PMM
+
+Upgrade the PMM Server first, then each sink's `pmm-client`. Percona requires
+the server's version to be the same as the client's or newer, and `setup.sh`
+and `diagnose.sh` warn when a client is newer. With PMM 3.11.0 or newer on
+both sides, `setup.sh` updates the sink's service in place instead of
+re-adding it.
+
+### PMM Server
+
+These steps are for a PMM Server running in Docker, which is how both the
+DigitalOcean Marketplace image and Percona's install script run it. Neither
+sets up the component the PMM web UI uses to upgrade itself (Watchtower), so
+upgrade from the command line, on the PMM Server Droplet. They follow Percona's
+[Docker upgrade steps](https://docs.percona.com/percona-monitoring-and-management/3/pmm-upgrade/upgrade_docker.html),
+with a backup and two additions noted below.
+
+1. **Note the container's settings**, to give the new container the same ones:
+
+   ```bash
+   docker inspect pmm-server --format '{{.HostConfig.NetworkMode}}'
+   docker inspect pmm-server --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(PMM|PERCONA)_'
+   ```
+
+   On the Marketplace image these print `pmm-net`, then
+   `PERCONA_TELEMETRY_DISABLE=1` and
+   `PMM_PERCONA_PLATFORM_ADDRESS=https://check.percona.com`.
+
+2. **Download the new version** while the old one keeps running:
+
+   ```bash
+   docker pull percona/pmm-server:3
+   ```
+
+3. **Stop PMM and back up its data.** PMM can't be downgraded: the new version
+   converts the data, so the backup is the only way back.
+
+   ```bash
+   docker stop pmm-server
+   mkdir -p /root/pmm-backup
+   docker run --rm --volumes-from pmm-server -v /root/pmm-backup:/backup \
+     --user root --entrypoint tar percona/pmm-server:3 \
+     -czf /backup/srv-$(date +%F).tgz -C / srv
+   ```
+
+4. **Keep the old container, but stop it from ever starting again**, then
+   start the new one with the settings from step 1:
+
+   ```bash
+   docker rename pmm-server pmm-server-old
+   docker update --restart=no pmm-server-old
+   docker run --detach --restart always --network pmm-net --publish 443:8443 \
+     --volumes-from pmm-server-old \
+     -e PERCONA_TELEMETRY_DISABLE=1 \
+     -e PMM_PERCONA_PLATFORM_ADDRESS=https://check.percona.com \
+     --name pmm-server percona/pmm-server:3
+   ```
+
+   Use your own `--network` and `-e` values from step 1. `docker update
+   --restart=no` isn't in Percona's steps: without it, Docker would start the
+   old container again the next time Docker itself restarts, for example after
+   a reboot, and it would run against the same data.
+
+5. **Check it.** `docker ps` should show `pmm-server` as `healthy` within a
+   minute or so. Then, from an address the PMM firewall allows:
+
+   ```bash
+   echo | openssl s_client -alpn h2,http/1.1 -connect <PMM_SERVER_IP>:443 2>/dev/null | grep 'ALPN protocol'
+   ```
+
+   It should print `ALPN protocol: h2`. On a Marketplace Droplet first created
+   with PMM 3.10.0, if `pmm-mitigate-nginx2root.service` exists, keep it
+   disabled (`systemctl disable pmm-mitigate-nginx2root.service`). It was
+   written for 3.10.0's nginx and turns HTTP/2 off at every boot.
+
+The sinks reconnect by themselves once the server is healthy: in testing, two
+did so at once and one about 20 seconds later. While the server is down, each sink's pmm-agent keeps its QAN
+reports and sends them once it reconnects (see docs/architecture.md). In
+testing, the upgrade took PMM down for about 3 minutes, most of it the backup,
+and QAN lost none of those minutes on sinks whose client wasn't newer than the
+server.
+
+Once QAN looks right, remove the old container with `docker rm pmm-server-old`.
+Keep the backup until you're sure you won't need it.
+
+**PMM 3.9.1 or earlier:** once PMM 3.13.0 is out (expected January 2027), it
+can't upgrade these directly. Upgrade to a version from 3.10.0 through 3.12.x
+first; see Percona's
+[PostgreSQL 14 removal notes](https://docs.percona.com/percona-monitoring-and-management/3/pmm-upgrade/prepare_postgresql_14_removal.html).
+
+### Sinks (`pmm-client`)
+
+On each sink, once the PMM Server is upgraded:
+
+```bash
+apt-get update
+apt-get install --only-upgrade pmm-client
+cd ~/slow-logs-custom-sync-pmm
+git pull
+bash setup.sh
+bash diagnose.sh
+```
+
+- `--only-upgrade` installs the newest `pmm-client`. If the PMM Server isn't on
+  the newest release, install its version instead: `apt-cache madison
+  pmm-client` lists the versions, and `apt-get install pmm-client=<version>`
+  installs one, for example `pmm-client=3.12.0-1.noble`.
+- The package upgrade restarts pmm-agent and keeps its registration. In
+  testing, the node, service and agent IDs were unchanged.
+- `setup.sh` then updates the service in place: it prints
+  `updating it in place … (PMM client 3.12.0, server 3.12.0)`.
+- `diagnose.sh` prints both versions, and warns if the client is newer than
+  the server.
 
 ---
 
 ## How this was tested
+
+### PMM upgrade and in-place service updates (22 December 2026)
+
+- **The test environment's PMM Server** (Marketplace image, PMM 3.10.0) was
+  upgraded to 3.12.0 with the steps in [PMM Server](#pmm-server). Its two
+  long-running sinks were then upgraded:
+  - one on Ubuntu 24.04, in two passes: the new code with `pmm-client` 3.10.0
+    (the service was re-added), then `pmm-client` 3.12.0 (updated in place);
+  - one on Ubuntu 26.04, in the order in [Sinks](#sinks-pmm-client). Its
+    service and agent IDs never changed.
+  Both ended with `diagnose.sh` at 17 passed, 0 warnings, 0 failed.
+- **Two new 26.04 sinks**, each with its own forked database and workload,
+  covered the other combinations:
+  - a fresh install against the 3.12.0 Marketplace image (`pmm-client`
+    3.12.0), then re-runs that updated the service in place, including a
+    label change and a removed label;
+  - a fresh install against the 3.10.0 server: `setup.sh` installed
+    `pmm-client` 3.10.0 rather than the newest, 3.12.0. Re-runs removed and
+    re-added the service.
+  - The same sink with `pmm-client` 3.12.0 against the 3.10.0 server: the
+    version warnings, and the service re-added. After the server upgrade, the
+    re-run updated it in place.
+  - An upgrade from `20669cc`, from before the saved position: the daemon
+    logged `No saved position (first start)` once, then
+    `Resuming … at byte …`, and no warnings.
+
+### Sinks with the `sed` edit (4 December 2026)
 
 On 4 December 2026, two Ubuntu 24.04 sinks were deployed from `5b95d56`, the
 last version before `PMM_SERVICE_NAME`, and both reported to one PMM 3.10.0

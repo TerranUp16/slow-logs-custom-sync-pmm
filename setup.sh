@@ -327,9 +327,18 @@ chmod 750 /var/log/mysql_sink "$INCOMING_DIR"
 chmod 2750 "$PROCESSED_DIR"
 chmod 755 "$SCRIPT_DIR"
 
-echo "==> Deploying transform_logs.py"
+echo "==> Deploying transform_logs.py and its systemd unit"
 cp "$(dirname "$0")/transform_logs.py" "$SCRIPT_DIR/transform_logs.py"
 chmod +x "$SCRIPT_DIR/transform_logs.py"
+# The unit goes in now, with the code, not where the daemon is (re)started
+# below: the daemon has Requires=rsyslog.service, so the rsyslog restart further
+# down restarts a running daemon too. With only the new code in place, that
+# restart ran it under the OLD unit — on an upgrade from before the saved
+# position, one with no StateDirectory, so it logged "Can't write
+# …/position.json". Now that restart already runs the new code under the new
+# unit, and the explicit restart below resumes from the position it saved.
+cp "$(dirname "$0")/slow-query-sink.service" /etc/systemd/system/slow-query-sink.service
+systemctl daemon-reload
 
 echo "==> Installing socat, mysql-client, rsyslog TLS driver, and certbot"
 apt-get update -q
@@ -466,7 +475,24 @@ if ! command -v pmm-admin &>/dev/null; then
   rm -f /tmp/percona-release.deb
   percona-release enable pmm3-client
   apt-get update -q
-  apt-get install -y pmm-client
+  # Percona: "Make sure that the PMM Server version is higher than or equal to
+  # the PMM Client version" (PMM upgrade docs). The repo's newest pmm-client
+  # can be newer than this sink's PMM Server, so install the newest one that
+  # isn't.
+  PMM_CLIENT_PKG="pmm-client"
+  if PMM_SERVER_VER="$(pmm_server_version)"; then
+    if PMM_CLIENT_PICK="$(pmm_pick_client_version "$PMM_SERVER_VER")"; then
+      PMM_CLIENT_PKG="pmm-client=${PMM_CLIENT_PICK}"
+      echo "  PMM Server is ${PMM_SERVER_VER}: installing pmm-client ${PMM_CLIENT_PICK}, the newest that isn't newer than the server."
+    else
+      echo "  WARNING: the Percona repo has no pmm-client as old as PMM Server ${PMM_SERVER_VER}; installing the newest." >&2
+      echo "  Upgrade the PMM Server: Percona requires its version to be the same as the client's or newer." >&2
+    fi
+  else
+    echo "  WARNING: couldn't read the PMM Server's version (see above); installing the newest pmm-client." >&2
+    echo "  If the PMM Server is older, upgrade it: Percona requires its version to be the same as the client's or newer." >&2
+  fi
+  apt-get install -y "$PMM_CLIENT_PKG"
 else
   echo "  pmm-client already installed: $(pmm-admin --version 2>&1 | head -1)"
 fi
@@ -506,12 +532,11 @@ systemctl restart socat-mysql-proxy.service
 echo "==> Removing legacy cron job (replaced by systemd service)"
 ( crontab -l 2>/dev/null | grep -v transform_logs ) | crontab - || true
 
-echo "==> Installing slow-query-sink systemd service"
-cp "$(dirname "$0")/slow-query-sink.service" /etc/systemd/system/slow-query-sink.service
-systemctl daemon-reload
-# restart, not just `enable --now`: after `git pull && bash setup.sh` the daemon
-# is already running the OLD transform_logs.py, and `--now` wouldn't pick up
-# the new code or unit until the next reboot.
+echo "==> Starting slow-query-sink service"
+# The unit file was installed with transform_logs.py above. On a re-run the
+# rsyslog restart has normally restarted the daemon with the new code already;
+# `restart` rather than `enable --now` makes sure of it whatever state the
+# daemon was in, and costs nothing: it resumes from its saved position.
 systemctl enable slow-query-sink.service
 systemctl restart slow-query-sink.service
 
@@ -590,7 +615,16 @@ if [ -f "$PROCESSED_DIR/native_slow_query.log" ]; then
   chmod 640 "$PROCESSED_DIR/native_slow_query.log"
 fi
 systemctl restart pmm-agent
-sleep 3  # give agent time to connect before adding service
+# Wait for pmm-agent to reconnect (normally a few seconds). Registering the
+# service needs it, and the PMM Server's version, which decides how the service
+# is registered, is only known while it's connected. Carry on after 30 s
+# anyway: `pmm-admin add` then reports what's wrong.
+for _ in $(seq 1 30); do
+  sleep 1
+  AGENT_CONNECTED=false
+  read -r _ _ _ _ AGENT_CONNECTED < <(pmm_local_status) || true
+  [ "$AGENT_CONNECTED" = "true" ] && break
+done
 
 echo "==> Resolving slow_query_log_file path from DB (via socat proxy)"
 # ssl-mode=VERIFY_CA validates the DB cert chain against DO's CA bundle; it does not
@@ -676,50 +710,95 @@ systemctl daemon-reload
 systemctl enable --now mysql-sink-reconcile.timer
 
 echo "==> Registering MySQL service '${PMM_SERVICE_NAME}' in PMM"
+read -r PMM_CLIENT_VER PMM_SERVER_VER < <(pmm_versions) || true
+PMM_CLIENT_VER="${PMM_CLIENT_VER:--}"; PMM_SERVER_VER="${PMM_SERVER_VER:--}"
+if pmm_client_newer "$PMM_CLIENT_VER" "$PMM_SERVER_VER"; then
+  cat >&2 <<MSG
+  WARNING: pmm-client ${PMM_CLIENT_VER} is newer than the PMM Server (${PMM_SERVER_VER}).
+  Percona requires the PMM Server's version to be the same as the client's or
+  newer. Upgrade the PMM Server (see UPGRADING.md, "Upgrading PMM"), then
+  re-run setup.sh.
+MSG
+fi
 # PMM_SERVICE_NAME changed since the last run? Then this sink's service is
 # still registered under the old name on the same local proxy port — remove it
-# rather than leave a dead duplicate of this endpoint in PMM.
+# rather than leave a dead duplicate of this endpoint in PMM. (`pmm-admin
+# update` can't rename a service.)
 while read -r OLD_SVC; do
   [ -n "$OLD_SVC" ] || continue
   echo "  Removing this sink's previous service '${OLD_SVC}' (same 127.0.0.1:${LOCAL_PROXY_PORT}; PMM_SERVICE_NAME is now '${PMM_SERVICE_NAME}')."
   pmm-admin remove mysql "$OLD_SVC"
 done < <(pmm_stale_services "$PMM_SERVICE_NAME" "$LOCAL_PROXY_PORT")
-if pmm_service_exists "$PMM_SERVICE_NAME"; then
-  # Re-register rather than skip, so a re-run applies the current .env —
-  # a new DB_PASS after a DB replacement, a changed LOCAL_PROXY_PORT or labels.
-  # (pmm-admin can't change most of these on an existing service, and the old
-  # password can't be read back to compare.) QAN history is kept: it's
-  # filtered by service name, which doesn't change.
-  echo "  Service '${PMM_SERVICE_NAME}' already registered on this node — re-registering it with the current .env."
-  pmm-admin remove mysql "$PMM_SERVICE_NAME"
-fi
-# Optional grouping labels, passed only when set (for comparing endpoints, e.g.
-# primary vs replica, or old vs new clusters, in one PMM).
-LABEL_ARGS=()
-[ -n "$PMM_ENVIRONMENT" ]     && LABEL_ARGS+=(--environment="$PMM_ENVIRONMENT")
-[ -n "$PMM_CLUSTER" ]         && LABEL_ARGS+=(--cluster="$PMM_CLUSTER")
-[ -n "$PMM_REPLICATION_SET" ] && LABEL_ARGS+=(--replication-set="$PMM_REPLICATION_SET")
-[ -n "$PMM_CUSTOM_LABELS" ]   && LABEL_ARGS+=(--custom-labels="$PMM_CUSTOM_LABELS")
-# Residual limitations (pmm-admin tooling, not config choices):
-#  - --password is the only way to supply credentials; briefly visible in argv.
+# Residual limitations (pmm-admin tooling, not config choices), for both the
+# update and the add below:
+#  - --password is the only way to supply MySQL credentials (update's
+#    --credentials-source file isn't offered for MySQL); briefly visible in argv.
 #  - --tls-skip-verify stays: the agent connects to 127.0.0.1 (socat) while the
 #    DB cert is issued for the DO hostname, so strict verification can't match.
 #    The DB hop is still TLS-encrypted end-to-end through the socat passthrough.
-# PMM's own slow-log rotation is disabled in the next step rather than with
-# --size-slow-logs here: pmm-admin 3.10 rejects the documented "-1" ("unknown
-# unit") and only takes "-1B", and the next step has to exist anyway to fix
-# services registered by older versions of this script.
-pmm-admin add mysql \
-  --username="$PMM_MONITOR_USER" \
-  --password="$DB_PASS" \
-  --host=127.0.0.1 \
-  --port="$LOCAL_PROXY_PORT" \
-  --query-source=slowlog \
-  --tls \
-  --tls-skip-verify \
-  --skip-connection-check \
-  "${LABEL_ARGS[@]}" \
-  "$PMM_SERVICE_NAME"
+#  - --skip-connection-check: setup.sh has already checked these credentials
+#    through the same proxy (the slow_query_log_file lookup above).
+REGISTER=add
+if pmm_service_exists "$PMM_SERVICE_NAME"; then
+  # Apply the current .env on every re-run (a new DB_PASS after a DB
+  # replacement, a changed LOCAL_PROXY_PORT or labels); the old password can't
+  # be read back to compare.
+  if pmm_supports_update "$PMM_CLIENT_VER" "$PMM_SERVER_VER"; then
+    # PMM 3.11+: change the service in place. It keeps its service and agent
+    # IDs, and with them everything PMM ties to those IDs. Every setting
+    # this script manages is passed, the labels too, so a label removed from
+    # .env is cleared (an empty value clears it); anything else, such as a
+    # setting changed by hand in PMM, is left alone.
+    REGISTER=update
+    echo "  Service '${PMM_SERVICE_NAME}' already registered on this node — updating it in place with the current .env (PMM client ${PMM_CLIENT_VER}, server ${PMM_SERVER_VER}). It keeps its service ID."
+    UPDATE_OUT="$(pmm-admin update mysql "$PMM_SERVICE_NAME" \
+      --username="$PMM_MONITOR_USER" \
+      --password="$DB_PASS" \
+      --host=127.0.0.1 \
+      --port="$LOCAL_PROXY_PORT" \
+      --query-source=slowlog \
+      --tls \
+      --tls-skip-verify \
+      --skip-connection-check \
+      --environment="$PMM_ENVIRONMENT" \
+      --cluster="$PMM_CLUSTER" \
+      --replication-set="$PMM_REPLICATION_SET" \
+      --custom-labels="$PMM_CUSTOM_LABELS")"
+    # Show what changed (secrets are printed as "(new value)", never in clear).
+    printf '%s\n' "$UPDATE_OUT" | sed -n '/^Changed settings:/,/^$/p; /^No settings changed/p' | sed '/^$/d; s/^/  /'
+  else
+    # PMM 3.10 and earlier have no `pmm-admin update`: remove the service and
+    # add it again. It gets a new service ID; QAN history is still shown,
+    # because QAN filters by service name, which doesn't change.
+    echo "  Service '${PMM_SERVICE_NAME}' already registered on this node — re-registering it with the current .env."
+    echo "  (PMM client ${PMM_CLIENT_VER}, server ${PMM_SERVER_VER}: updating in place needs 3.11.0 or newer on both, so it's removed and added again, with a new service ID.)"
+    pmm-admin remove mysql "$PMM_SERVICE_NAME"
+  fi
+fi
+if [ "$REGISTER" = add ]; then
+  # Optional grouping labels, passed only when set (for comparing endpoints,
+  # e.g. primary vs replica, or old vs new clusters, in one PMM).
+  LABEL_ARGS=()
+  [ -n "$PMM_ENVIRONMENT" ]     && LABEL_ARGS+=(--environment="$PMM_ENVIRONMENT")
+  [ -n "$PMM_CLUSTER" ]         && LABEL_ARGS+=(--cluster="$PMM_CLUSTER")
+  [ -n "$PMM_REPLICATION_SET" ] && LABEL_ARGS+=(--replication-set="$PMM_REPLICATION_SET")
+  [ -n "$PMM_CUSTOM_LABELS" ]   && LABEL_ARGS+=(--custom-labels="$PMM_CUSTOM_LABELS")
+  # PMM's own slow-log rotation is disabled in the next step rather than with
+  # --size-slow-logs here: pmm-admin 3.10 rejects the documented "-1" ("unknown
+  # unit") and only takes "-1B", and the next step has to exist anyway to fix
+  # services registered by older versions of this script.
+  pmm-admin add mysql \
+    --username="$PMM_MONITOR_USER" \
+    --password="$DB_PASS" \
+    --host=127.0.0.1 \
+    --port="$LOCAL_PROXY_PORT" \
+    --query-source=slowlog \
+    --tls \
+    --tls-skip-verify \
+    --skip-connection-check \
+    "${LABEL_ARGS[@]}" \
+    "$PMM_SERVICE_NAME"
+fi
 
 echo "==> Verifying service registration"
 if ! pmm_service_exists "$PMM_SERVICE_NAME"; then

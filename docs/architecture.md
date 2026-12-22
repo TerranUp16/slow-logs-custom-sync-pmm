@@ -125,21 +125,25 @@ The parts on either side of the daemon behave differently when they restart:
     10 minutes around it. The 10-minute power-off lost one slow query out of
     about 480. rsyslog is restarted by a sink reboot, `systemctl restart
     rsyslog`, a `setup.sh` re-run and the certificate renewal hook.
-- **PMM's slowlog agent** (pmm-agent 3.10) adds up queries a minute at a time
-  and drops the minute in progress when it stops. When it starts, it reads
-  only what's written after it opens the slow log. (See
+- **PMM's slowlog agent** (pmm-agent 3.10 through 3.12) adds up queries a
+  minute at a time and drops the minute in progress when it stops. When it
+  starts, it reads only what's written after it opens the slow log. (See
   `agent/agents/mysql/slowlog/slowlog.go` and
-  `agent/utils/filereader/continuous_file_reader.go` in percona/pmm v3.10.0.)
+  `agent/utils/filereader/continuous_file_reader.go` in percona/pmm v3.10.0.
+  The file reader is unchanged in v3.12.0; the slowlog agent only gained a
+  filter that drops PMM's own Real-Time Analytics queries.)
   So QAN can be short of up to about a minute of queries whenever pmm-agent
   or its slowlog agent restarts: a sink reboot, `systemctl restart
-  pmm-agent`, or a `setup.sh` re-run, which re-registers the service. The
+  pmm-agent`, a `pmm-client` upgrade, or a `setup.sh` re-run, which restarts
+  pmm-agent and updates or re-adds the service. The
   queries are all in `native_slow_query.log`; the sink can't change what PMM
   does with them. On a test sink rebooted 49 seconds into a minute, QAN came
   up 23 queries short, that minute's queries up to the reboot.
 - **The PMM Server** being down, for an upgrade or a reboot, costs little.
   While pmm-agent can't reach it, pmm-agent keeps up to 100 one-minute QAN
   reports in memory (`qanRequestsBufferSize` in
-  `agent/agents/supervisor/supervisor.go`, percona/pmm v3.10.0) and sends
+  `agent/agents/supervisor/supervisor.go`, percona/pmm v3.10.0, unchanged in
+  v3.12.0) and sends
   them once it reconnects. Only a report that is being sent at the moment
   the connection drops is discarded (`agent/client/client.go`). vmagent
   buffers metrics too. After a ~40-second PMM Server reboot, QAN's
