@@ -265,9 +265,12 @@ if command -v pmm-admin >/dev/null 2>&1; then
     # "Running" is necessary but not sufficient: if the path it tails vanishes
     # (e.g. PMM's own rotation renamed our symlink), the agent stays "Running"
     # while logging "Failed to stat" every second and sending nothing.
-    STAT_ERRORS="$(journalctl -u pmm-agent --since '5 min ago' --no-pager 2>/dev/null | grep 'Failed to stat' | grep -c "agentID=${SLOWLOG_ID}" || true)"
+    # That failure repeats every second, so look at the last minute only: a
+    # fresh install logs one such error before the first slow query creates
+    # the processed log, and that one isn't a problem.
+    STAT_ERRORS="$(journalctl -u pmm-agent --since '1 min ago' --no-pager 2>/dev/null | grep 'Failed to stat' | grep -c "agentID=${SLOWLOG_ID}" || true)"
     if [ "${STAT_ERRORS:-0}" -gt 0 ]; then
-      fail "the slowlog agent reports ${SLOWLOG_STATUS}, but pmm-agent logged $STAT_ERRORS 'Failed to stat' error(s) for it in the last 5 min — the slow-log path it tails is missing (see verify-slow-log.sh output above). Fix: git pull && bash setup.sh"
+      fail "the slowlog agent reports ${SLOWLOG_STATUS}, but pmm-agent logged $STAT_ERRORS 'Failed to stat' error(s) for it in the last minute — the slow-log path it tails is missing (see verify-slow-log.sh output above). Fix: git pull && bash setup.sh"
     elif [ "$SLOWLOG_STATUS" = "RUNNING" ] || [ "$SLOWLOG_STATUS" = "AGENT_STATUS_RUNNING" ]; then
       pass "slowlog agent for '${PMM_SERVICE_NAME}' is Running"
     else
