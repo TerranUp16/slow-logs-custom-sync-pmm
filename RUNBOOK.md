@@ -28,8 +28,8 @@ QAN ingestion has a separate polling interval — see Step 6 and Troubleshooting
 
 | What | Notes |
 |------|-------|
-| **PMM Server Droplet** | **Ubuntu 22.04, 24.04 or 26.04 LTS** — see "Supported OS versions" below. Minimum 4 GB RAM (8 GB recommended). Must be provisioned and reachable before running `setup.sh`. On PMM 3.10.0 and earlier, restrict its port 443 and make sure HTTP/2 is on (Step 1, "Restrict port 443, and make sure HTTP/2 is on"). Note DigitalOcean offers [a prebuilt Marketplace Droplet to make this deployment easier](https://marketplace.digitalocean.com/apps/percona-monitoring-and-management) |
-| **Sink Droplet** | **Ubuntu 22.04, 24.04 or 26.04 LTS** — see "Supported OS versions" below. Any size (required size based on database query load; can upscale the Droplet later if initial size guess is too small or weak). This is where `setup.sh` runs. |
+| **PMM Server Droplet** | **PMM 3.11.0 or newer** (see Step 1, "PMM version"); 3.12.0 was validated in December 2026. Minimum 4 GB RAM (8 GB recommended). Must be provisioned and reachable before running `setup.sh`. Restrict its port 443 (Step 1). On PMM 3.10.0 and earlier, also make sure HTTP/2 is on (Step 1, "PMM 3.10.0 and earlier: make sure HTTP/2 is on"). Note DigitalOcean offers [a prebuilt Marketplace Droplet to make this deployment easier](https://marketplace.digitalocean.com/apps/percona-monitoring-and-management); its current image runs PMM 3.12.0 on Ubuntu 24.04 |
+| **Sink Droplet** | **Ubuntu 26.04 LTS recommended**; 24.04 and 22.04 LTS also supported — see "Supported OS versions" below. Any size (required size based on database query load; can upscale the Droplet later if initial size guess is too small or weak). This is where `setup.sh` runs. |
 | **DNS hostname for the sink** | A public DNS **A record** pointing at the sink Droplet's IP (e.g. `logs.example.com → <SINK_IP>`). Required — the sink presents a Let's Encrypt cert for this name, and certbot's HTTP-01 challenge needs it to resolve here. No domain handy? `<IP-dashed>.sslip.io` works for testing. |
 | **DO Managed MySQL** | Slow query log must be enabled in the DO control panel (Database → Settings → Slow query log). |
 | **`pmm_monitor` DB user** | Create via DO control panel (Database → Users). DO grants appropriate access by default — no additional `GRANT` statements needed. |
@@ -37,13 +37,14 @@ QAN ingestion has a separate polling interval — see Step 6 and Troubleshooting
 
 ### Supported OS versions
 
-**Ubuntu 22.04 LTS, 24.04 LTS and 26.04 LTS.** These are the Ubuntu releases
-Percona's `pmm3-client` apt repository publishes `pmm-client` for (`jammy`,
-`noble`, `resolute`) — `setup.sh` installs it from there via `percona-release`
-with no manual repo edits. The full pipeline has been validated end to end on
-24.04 and 26.04 (pmm-client 3.10.0, November 2026). Percona's own docs only
-say "Ubuntu Server LTS" without listing versions, so if a future Ubuntu
-release appears, check for its codename under
+**Ubuntu 26.04 LTS (recommended for new sinks), 24.04 LTS and 22.04 LTS.**
+These are the Ubuntu releases Percona's PMM Client docs list, and the ones its
+`pmm3-client` apt repository publishes `pmm-client` for (`resolute`, `noble`,
+`jammy`). `setup.sh` installs it from there via `percona-release` with no
+manual repo edits. The full pipeline has been validated end to end on 26.04
+with PMM 3.12.0 (December 2026), and on 24.04 and 26.04 with PMM 3.10.0
+(November 2026); 22.04 wasn't part of these tests. If a future Ubuntu release
+appears, check for its codename under
 `https://repo.percona.com/pmm3-client/apt/dists/` before using it.
 
 `setup.sh` prints a warning (not a hard stop) on any other version, so
@@ -94,64 +95,91 @@ touching the others (see "Monitoring multiple Managed MySQL endpoints" below).
   longer works (the default credentials are gone) — you must generate the
   token manually from then on.
 
-### Restrict port 443, and make sure HTTP/2 is on (PMM 3.10.0 and earlier)
+### PMM version
+
+Use PMM 3.11.0 or newer. Percona's install script above installs the newest
+release, and the DigitalOcean Marketplace image runs PMM 3.12.0 (image built
+18 December 2026). 3.11.0 matters here for two reasons:
+
+- It fixes an nginx vulnerability in PMM 3.10.0 and earlier (see "PMM 3.10.0
+  and earlier: make sure HTTP/2 is on" below).
+- With it, a `setup.sh` re-run changes the existing MySQL service in place
+  (`pmm-admin update`), so the service keeps its PMM ID. With PMM 3.10.0 and
+  earlier, on the server or on the sink's `pmm-client`, `setup.sh` removes the
+  service and adds it again under the same name, with a new ID.
+
+`setup.sh` installs the newest `pmm-client` that isn't newer than this PMM
+Server, because Percona requires the server's version to be the same as the
+client's or newer. When you upgrade, upgrade the PMM Server first, then the
+sinks' `pmm-client` (see [UPGRADING.md, "Upgrading PMM"](UPGRADING.md#upgrading-pmm)).
+
+### Restrict port 443
+
+Allow port 443 only from your sinks and your own addresses. Only the sinks'
+pmm-agents and the people using the web UI need it, and the UI accepts the
+default `admin`/`admin` login until someone changes the password. On PMM
+3.10.0 and earlier, this is also the mitigation for the nginx vulnerability
+described in the next section.
+
+Use a DigitalOcean Cloud Firewall on the PMM Server Droplet rather than `ufw`:
+PMM runs in Docker, and Docker's published ports bypass `ufw`. Allow:
+- TCP 443 from the sink Droplets. The easiest way is a tag: tag every sink
+  Droplet (e.g. `pmm-sink`) and use the tag as the source.
+- TCP 443 (web UI) and 22 (SSH) from the addresses you administer PMM from.
+- Nothing else inbound; leave outbound open. In testing, the sinks needed
+  no other inbound rule: their agents connect to the server, not the other
+  way round.
+
+With `doctl` (replace the placeholders; the tag must already exist):
+```bash
+doctl compute firewall create --name pmm-server-fw \
+  --droplet-ids <PMM_DROPLET_ID> \
+  --inbound-rules "protocol:tcp,ports:443,tag:pmm-sink protocol:tcp,ports:443,address:<ADMIN_IP>/32 protocol:tcp,ports:22,address:<ADMIN_IP>/32" \
+  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 protocol:icmp,address:0.0.0.0/0,address:::/0"
+```
+
+### PMM 3.10.0 and earlier: make sure HTTP/2 is on
 
 PMM Server 3.10.0 and earlier bundle an nginx affected by
 [CVE-2026-123007](https://access.redhat.com/security/cve/cve-2026-123007), a
-remote-code-execution flaw in nginx's HTTP/2 handling. Percona's fix is PMM
-3.11.0, which hadn't been released as of 25 November 2026; upgrade to it once
-it's out. Until then, do both of these:
+remote-code-execution flaw in nginx's HTTP/2 handling. Percona fixed it in PMM
+3.11.0 (released 26 November 2026, with nginx 1.30.7), so the best fix is to
+upgrade (see [UPGRADING.md, "Upgrading PMM"](UPGRADING.md#upgrading-pmm)). Until
+you do, keep port 443 restricted as above, and check that HTTP/2 is on.
 
-1. **Allow port 443 only from your sinks and your own addresses.** Use a
-   DigitalOcean Cloud Firewall on the PMM Server Droplet rather than `ufw`:
-   PMM runs in Docker, and Docker's published ports bypass `ufw`. Allow:
-   - TCP 443 from the sink Droplets. The easiest way is a tag: tag every sink
-     Droplet (e.g. `pmm-sink`) and use the tag as the source.
-   - TCP 443 (web UI) and 22 (SSH) from the addresses you administer PMM from.
-   - Nothing else inbound; leave outbound open. In testing, the sinks needed
-     no other inbound rule: their agents connect to the server, not the other
-     way round.
+pmm-agent connects to the PMM Server over gRPC, which needs HTTP/2. The
+DigitalOcean Marketplace PMM 3.10.0 image (builds from 18 November 2026 on)
+turns HTTP/2 off on first boot to mitigate the CVE, and with it off no
+pmm-agent can connect: `setup.sh` fails at `pmm-admin add mysql` with
+"pmm-agent is not connected to PMM Server", and `journalctl -u pmm-agent` on
+the sink shows `tls: no application protocol`. The 3.12.0 image doesn't do
+this: in testing on 22 December 2026, HTTP/2 was on after first boot, and the
+image has no unit that turns it off.
 
-   With `doctl` (replace the placeholders; the tag must already exist):
-   ```bash
-   doctl compute firewall create --name pmm-server-fw \
-     --droplet-ids <PMM_DROPLET_ID> \
-     --inbound-rules "protocol:tcp,ports:443,tag:pmm-sink protocol:tcp,ports:443,address:<ADMIN_IP>/32 protocol:tcp,ports:22,address:<ADMIN_IP>/32" \
-     --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 protocol:icmp,address:0.0.0.0/0,address:::/0"
-   ```
-
-2. **Turn HTTP/2 back on if it's off.** pmm-agent connects to the PMM Server
-   over gRPC, which needs HTTP/2. The DigitalOcean Marketplace PMM image
-   (builds from 18 November 2026 on) turns HTTP/2 off on first boot to
-   mitigate the CVE, and with it off no pmm-agent can connect: `setup.sh`
-   fails at `pmm-admin add mysql` with "pmm-agent is not connected to PMM
-   Server", and `journalctl -u pmm-agent` on the sink shows `tls: no
-   application protocol`. Check from a machine step 1 allows:
-   ```bash
-   echo | openssl s_client -alpn h2,http/1.1 -connect <PMM_SERVER_IP>:443 2>/dev/null | grep 'ALPN protocol'
-   ```
-   `ALPN protocol: h2` means it's on; `ALPN protocol: http/1.1` means it's
-   off. To turn it back on — only once step 1 is in place — run this on the
-   PMM Server Droplet, then check again:
-   ```bash
-   # Marketplace image only: stop its boot-time unit turning HTTP/2 off again
-   systemctl disable pmm-mitigate-nginx2root.service
-   docker exec pmm-server sh -c 'grep -q "^ *http2 on;" /etc/nginx/conf.d/pmm.conf || sed -i "/^ *listen 8443 ssl;/a\    http2 on;" /etc/nginx/conf.d/pmm.conf'
-   docker exec pmm-server nginx -t
-   docker exec pmm-server supervisorctl restart nginx
-   ```
-   - The Marketplace image turns HTTP/2 off at every boot, with
-     `pmm-mitigate-nginx2root.service`, so disabling that unit is what makes
-     the change last. If `systemctl` says the unit doesn't exist, this server
-     doesn't have it; run the other three lines. To undo, `systemctl enable`
-     the unit and reboot.
-   - The `docker exec` lines restore the `http2 on;` line PMM's own image
-     ships with, and are safe to run again. `nginx -t` may warn that
-     `ssl_stapling` is ignored; that's PMM's self-signed certificate, and
-     harmless.
-   - In testing, the change survived reboots once the unit was disabled. It
-     doesn't survive a re-created container, so check again after upgrading
-     PMM.
+Check from an address the firewall allows:
+```bash
+echo | openssl s_client -alpn h2,http/1.1 -connect <PMM_SERVER_IP>:443 2>/dev/null | grep 'ALPN protocol'
+```
+`ALPN protocol: h2` means it's on; `ALPN protocol: http/1.1` means it's
+off. To turn it back on — only once port 443 is restricted — run this on the
+PMM Server Droplet, then check again:
+```bash
+# Marketplace image only: stop its boot-time unit turning HTTP/2 off again
+systemctl disable pmm-mitigate-nginx2root.service
+docker exec pmm-server sh -c 'grep -q "^ *http2 on;" /etc/nginx/conf.d/pmm.conf || sed -i "/^ *listen 8443 ssl;/a\    http2 on;" /etc/nginx/conf.d/pmm.conf'
+docker exec pmm-server nginx -t
+docker exec pmm-server supervisorctl restart nginx
+```
+- The Marketplace 3.10.0 image turns HTTP/2 off at every boot, with
+  `pmm-mitigate-nginx2root.service`, so disabling that unit is what makes
+  the change last. If `systemctl` says the unit doesn't exist, this server
+  doesn't have it; run the other three lines. To undo, `systemctl enable`
+  the unit and reboot.
+- The `docker exec` lines restore the `http2 on;` line PMM's own image
+  ships with, and are safe to run again. `nginx -t` may warn that
+  `ssl_stapling` is ignored; that's PMM's self-signed certificate, and
+  harmless.
+- In testing, the change survived reboots once the unit was disabled.
 
 ---
 
@@ -370,9 +398,9 @@ bash setup.sh
 `setup.sh` does the following automatically:
 1. Checks this is a supported Ubuntu version (warns, doesn't block, if not), then verifies direct DB connectivity before making any changes.
 2. Creates the dedicated `mysqlsink` service user and `/var/log/mysql_sink/{bin,incoming,processed}` with least-privilege ownership.
-3. Deploys `transform_logs.py` and installs `socat`, a MySQL client, `rsyslog-openssl`, and `certbot`.
+3. Deploys `transform_logs.py` and its systemd unit, and installs `socat`, a MySQL client, `rsyslog-openssl`, and `certbot`.
 4. Deploys the private CA cert, obtains (or reuses) a Let's Encrypt cert for `SINK_HOSTNAME`, and configures rsyslog for mutual-TLS syslog on port 6514 using the `ossl` driver.
-5. Installs `pmm-client`, creates the `socat` proxy service (so PMM connects to the DB via a local-looking address), and starts `slow-query-sink.service`.
+5. Installs `pmm-client` — the newest version that isn't newer than the PMM Server, which it asks for its version first — creates the `socat` proxy service (so PMM connects to the DB via a local-looking address), and starts `slow-query-sink.service`.
 6. Registers the node with PMM Server — after a read-only preflight (before
    anything is changed) that a PMM node with this name isn't another
    machine's and the service name isn't already used by another node. If this
@@ -385,16 +413,24 @@ It's idempotent — safe to re-run after fixing a config issue, and after a
 `git pull` to pick up fixes: a re-run restarts rsyslog, `slow-query-sink` and the
 `socat` proxy so they run the new code/config (the daemon resumes the
 incoming log where it stopped, so its restart doesn't skip slow queries.
-QAN can still miss up to a minute while PMM's agent is re-registered, and
+QAN can still miss up to a minute while PMM's agent restarts, and
 the rsyslog restart can drop a second or two of what DO was sending at that
 moment; see Troubleshooting and docs/architecture.md), keeps the existing PMM node
-(same node ID), and re-registers the MySQL service under the same name so it
-picks up the current `.env` (e.g. a new `DB_PASS` after a DB replacement, or
-changed labels). QAN history stays available under the service name; the
-service's PMM ID changes. To force a full node re-registration (e.g. after
+(same node ID), and applies the current `.env` to the MySQL service under the
+same name (e.g. a new `DB_PASS` after a DB replacement, or changed labels):
+- **PMM 3.11.0 or newer**, on the PMM Server and on this sink's `pmm-client`:
+  `setup.sh` updates the service in place with `pmm-admin update` and prints
+  the settings that changed. The service keeps its PMM ID. A label removed
+  from `.env` is cleared.
+- **PMM 3.10.0 or earlier** on either side: `setup.sh` removes the service and
+  adds it again. QAN history stays available under the service name; the
+  service's PMM ID changes.
+
+`setup.sh` prints both versions, and warns if `pmm-client` is newer than the
+PMM Server. To force a full node re-registration (e.g. after
 rotating `PMM_TOKEN` while the old token still works), run
 `PMM_FORCE_REREGISTER=1 bash setup.sh`. Upgrading a sink that's already
-running: see [UPGRADING.md](UPGRADING.md).
+running, or PMM itself: see [UPGRADING.md](UPGRADING.md).
 
 It also disables PMM's own built-in slow-log rotation for the service and
 leaves rotation to the sink's logrotate config. PMM's rotation renames
@@ -570,7 +606,8 @@ node with the same name, so each sink needs:
 ### Labels: grouping and comparing endpoints
 
 `PMM_ENVIRONMENT`, `PMM_CLUSTER`, `PMM_REPLICATION_SET` and `PMM_CUSTOM_LABELS`
-(`key=value,key=value`) are passed to `pmm-admin add mysql` only when set, and
+(`key=value,key=value`) are passed to `pmm-admin add mysql` when set (and
+always to `pmm-admin update mysql`, empty ones too, so they're cleared), and
 show up as filters in QAN and on the dashboards. Give endpoints that belong
 together the same cluster/replication set, and tell them apart with a custom
 label such as `role=primary` / `role=replica`. The same works for an
@@ -578,7 +615,10 @@ old-versus-new comparison — e.g. label Standard-edition endpoints
 `edition=standard` and whatever else reports to the same PMM Server
 `edition=advanced`. (Advanced Edition clusters report to PMM directly via DO's
 managed PMM client and don't need a sink.) Changing a label in `.env` takes
-effect on the next `bash setup.sh`, which re-registers the service.
+effect on the next `bash setup.sh`. With PMM 3.11.0 or newer it updates the
+service in place, and clears a label you removed from `.env`; with 3.10.0 or
+earlier it removes the service and adds it again with the current labels
+(Step 5).
 
 ### Read-only replica notes
 
@@ -618,7 +658,7 @@ When the managed DB cluster is replaced (new hostname or password):
 3. On the sink Droplet, update `.env` with the new `DB_HOST` and `DB_PASS`.
 4. On the sink Droplet: `bash setup.sh`.
 
-The script is idempotent — it re-points and restarts the socat proxy at the new `DB_HOST`, recreates the symlink (the new cluster reports a different `slow_query_log_file` path), and re-registers the MySQL service in PMM with the new credentials (the node registration is kept).
+The script is idempotent — it re-points and restarts the socat proxy at the new `DB_HOST`, recreates the symlink (the new cluster reports a different `slow_query_log_file` path), and gives the MySQL service in PMM the new credentials: in place with PMM 3.11.0 or newer, by removing and re-adding it with 3.10.0 or earlier (Step 5). The node registration is kept.
 
 ---
 
@@ -631,7 +671,7 @@ re-pointing DO at it. Because `gen-certs.sh` runs per-Droplet, the new
 Droplet mints its **own new CA and client cert** — DO's Log Forwarding panel
 needs updating, it isn't a no-op this time:
 
-1. Provision a new Ubuntu droplet (22.04, 24.04 or 26.04 LTS).
+1. Provision a new Ubuntu droplet (26.04 LTS recommended; 24.04 and 22.04 LTS also supported).
 2. On the new Droplet: clone the repo (Step 2), create and fill in `.env`
    (Step 3) — using the same `DB_HOST`/`DB_PASS`, and the new Droplet's own
    `SINK_IP` — and repoint `SINK_HOSTNAME`'s DNS A record at the new droplet's
@@ -727,7 +767,7 @@ applies, rather than you needing to guess from the symptom alone.
 | `test_prepared_statements.py` fails with `AttributeError: module 'ssl' has no attribute 'wrap_socket'` | You're using Ubuntu 24.04's apt `python3-mysql.connector` (8.0.15), which doesn't work on Python 3.12. Use the venv from Step 6 instead |
 | `mysql_probe`/`setup.sh` preflight fails with `ERROR 1045 Access denied` | Networking is fine (you got a real MySQL auth response, not a timeout) — this is a credentials issue. Check `DB_PASS` in `.env` matches the current `pmm_monitor` password exactly; if `.env` was ever edited on Windows, check for a stray trailing `\r` (`cat -A .env \| grep DB_PASS` — a `^M` before the line end means CRLF snuck in and is silently corrupting the password when bash sources it: fix with `sed -i 's/\r$//' .env`). Also confirm `pmm_monitor` actually exists on *this* DB cluster, not a previous one. |
 | PMM agents not Running | `journalctl -u pmm-agent -n 50`; verify `PMM_TOKEN` is valid; check PMM server is reachable on port 443 |
-| `setup.sh` prints `Registered.`, then stops at `pmm-admin add mysql` with "pmm-agent is not connected to PMM Server"; `journalctl -u pmm-agent` repeats `tls: no application protocol` | The PMM Server has HTTP/2 turned off, and pmm-agent can't connect without it (gRPC). The DigitalOcean Marketplace PMM image does this on first boot (builds from 18 November 2026 on). Follow Step 1, "Restrict port 443, and make sure HTTP/2 is on", then re-run `bash setup.sh`: it keeps the registration it made and finishes |
+| `setup.sh` prints `Registered.`, then stops at `pmm-admin add mysql` with "pmm-agent is not connected to PMM Server"; `journalctl -u pmm-agent` repeats `tls: no application protocol` | The PMM Server has HTTP/2 turned off, and pmm-agent can't connect without it (gRPC). The DigitalOcean Marketplace PMM 3.10.0 image does this on first boot (builds from 18 November 2026 on; the 3.12.0 image doesn't). Upgrade the PMM Server to 3.11.0 or newer, or follow Step 1, "PMM 3.10.0 and earlier: make sure HTTP/2 is on". Then re-run `bash setup.sh`: it keeps the registration it made and finishes |
 | QAN shows no data | First check whether it's just lagging: `grep` the query text in `/var/log/mysql_sink/processed/native_slow_query.log` — if it's there, QAN's own ingestion has a polling delay on top of the sink's real-time write, give it a minute or two. If it's genuinely absent: run `bash verify-slow-log.sh` — it checks both the symlink path AND that the target file actually exists (`readlink -f` alone will resolve a path even if nothing exists there, which reads as "correct" when it isn't); confirm `mysql_slowlog_agent` is Running in `pmm-admin list` |
 | `socat-mysql-proxy` fails to start | Check `DB_HOST` and `DB_PORT` in `/etc/systemd/system/socat-mysql-proxy.service`; test connectivity: `nc -zv <DB_HOST> 25060` |
 | `setup.sh`'s DB preflight/probe fails outright (no connection), or `verify-slow-log.sh` errors | Read the printed checklist (from `mysql_probe` in `common.sh`) — most common cause is the sink Droplet not being in the DB cluster's **Trusted Sources** (Databases → cluster → Settings → Trusted Sources); DO drops the connection with no error visible on this end. Also check the socat proxy (`systemctl status socat-mysql-proxy`), credentials in `.env`, and that the CA cert matches this exact cluster. `bash verify-slow-log.sh --direct` bypasses the proxy to isolate proxy vs. DB/firewall |

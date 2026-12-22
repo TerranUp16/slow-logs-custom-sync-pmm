@@ -20,8 +20,9 @@ Full design rationale and pipeline diagram: [docs/architecture.md](docs/architec
 
 ## Prerequisites
 
-- Two Ubuntu Droplets: one running PMM Server, one to act as the sink
-  (**Ubuntu 24.04 LTS recommended**; 22.04 and 26.04 LTS also supported — see
+- Two Ubuntu Droplets: one running PMM Server (3.11.0 or newer recommended),
+  one to act as the sink (**Ubuntu 26.04 LTS recommended**; 24.04 and 22.04
+  LTS also supported — see
   [Supported OS versions](RUNBOOK.md#supported-os-versions)).
 - A public DNS A record pointing at the sink Droplet (or an
   [sslip.io](https://sslip.io) address for testing — see
@@ -33,16 +34,18 @@ Full design rationale and pipeline diagram: [docs/architecture.md](docs/architec
   non-HA sink Droplet by design (see [docs/architecture.md](docs/architecture.md));
   everything below runs in one SSH session on it.
 
-## Install (Ubuntu 24.04 LTS)
+## Install (Ubuntu 26.04 LTS)
 
-1. **Provision the PMM Server Droplet** and install PMM:
+1. **Provision the PMM Server Droplet** and install PMM (or use the
+   DigitalOcean Marketplace image, which runs PMM 3.12.0):
    ```bash
    curl -fsSL https://www.percona.com/get/pmm | bash
    ```
-   On PMM 3.10.0 and earlier, restrict its port 443 to your sinks, and make
-   sure HTTP/2 is on (the DigitalOcean Marketplace image turns it off, and
-   pmm-agent can't connect without it). See RUNBOOK Step 1, "Restrict port
-   443, and make sure HTTP/2 is on".
+   Restrict its port 443 to your sinks and your own addresses (RUNBOOK Step 1,
+   "Restrict port 443"). On PMM 3.10.0 and earlier, also make sure HTTP/2 is
+   on: the DigitalOcean Marketplace 3.10.0 image turns it off, and pmm-agent
+   can't connect without it (RUNBOOK Step 1, "PMM 3.10.0 and earlier: make
+   sure HTTP/2 is on").
 2. **Provision the sink Droplet, SSH in, and clone this repo there**:
    ```bash
    ssh root@<SINK_IP>
@@ -97,7 +100,7 @@ this repo directory — this file is gitignored and isn't a `.env` variable.
 `setup.sh` reads it from there and installs a copy to `DO_CA_BUNDLE` above.
 
 `.env` is gitignored — never commit it. Full field-by-field details:
-[RUNBOOK.md, Step 3](RUNBOOK.md#step-3--fill-in-env).
+[RUNBOOK.md, Step 3](RUNBOOK.md#step-3--create-and-fill-in-env).
 
 ## Usage: `setup.sh`
 
@@ -110,9 +113,11 @@ bash setup.sh
 It verifies DB connectivity first — failing fast with a real error if
 something's wrong, before touching anything — then: creates the sink service
 user and directories, sets up the mTLS syslog listener, obtains a Let's
-Encrypt cert, installs `pmm-client`, registers the node and MySQL service in
-PMM with `--query-source=slowlog`, and creates the symlink PMM needs. It's
-idempotent — safe to re-run after fixing a config issue.
+Encrypt cert, installs `pmm-client` (no newer than your PMM Server), registers
+the node and MySQL service in PMM with `--query-source=slowlog`, and creates
+the symlink PMM needs. It's idempotent — safe to re-run after fixing a config
+issue. With PMM 3.11.0 or newer, a re-run updates the service in place, so it
+keeps its PMM ID.
 
 Verify it worked:
 ```bash
